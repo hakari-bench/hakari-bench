@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 
+import pytest
+
 from hakari_bench.cli import MISSING_ATTENTION_IMPLEMENTATION_WARNING, build_parser, parse_args
 from hakari_bench.cli import _warn_if_missing_attention_implementation
 from hakari_bench.datasets import EvalTask, NanoDatasetSpec
@@ -1996,3 +1998,30 @@ def test_evaluation_language_arguments() -> None:
         assert parse_args([*base, "--lang", "en,code"]).lang == ["en,code"]
         assert parse_args([*base, "--lang", "en", "code"]).lang == ["en", "code"]
         assert parse_args([*base, "--english"]).english is True
+
+
+def _late_interaction_args(*extra: str):
+    return parse_args(["evaluate", "late-interaction", "--model", "org/model", *extra])
+
+
+def test_parse_args_accepts_late_interaction_corpus_memory_budget() -> None:
+    assert _late_interaction_args().late_interaction_exact_max_corpus_memory_gib is None
+
+    args = _late_interaction_args("--late-interaction-exact-max-corpus-memory-gib", "1.5")
+
+    assert args.late_interaction_exact_max_corpus_memory_gib == 1.5
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_parse_args_rejects_invalid_late_interaction_corpus_memory_budget(value: str) -> None:
+    with pytest.raises(SystemExit):
+        _late_interaction_args("--late-interaction-exact-max-corpus-memory-gib", value)
+
+
+def test_parse_args_accepts_late_interaction_corpus_memory_budget_from_params_json() -> None:
+    args = _late_interaction_args(
+        "--params-json",
+        json.dumps({"late_interaction": {"exact_max_corpus_memory_gib": 12}}),
+    )
+
+    assert args.late_interaction_exact_max_corpus_memory_gib == 12.0

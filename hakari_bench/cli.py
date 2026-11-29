@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -479,6 +480,15 @@ def _add_late_interaction_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--late-interaction-attend-to-expansion-tokens", action="store_true", default=None)
     parser.add_argument("--late-interaction-exact-doc-batch-size", type=int, default=128)
     parser.add_argument("--late-interaction-exact-query-batch-size", type=int, default=8)
+    parser.add_argument(
+        "--late-interaction-exact-max-corpus-memory-gib",
+        type=float,
+        default=None,
+        help=(
+            "Encode and score the corpus in chunks, holding at most about this much memory of document "
+            "token embeddings, instead of encoding the whole corpus before scoring."
+        ),
+    )
 
 
 def _add_output_args(parser: argparse.ArgumentParser, *, results_default: str) -> None:
@@ -795,6 +805,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--late-interaction-exact-doc-batch-size must be positive.")
         if args.late_interaction_exact_query_batch_size <= 0:
             parser.error("--late-interaction-exact-query-batch-size must be positive.")
+        corpus_memory = args.late_interaction_exact_max_corpus_memory_gib
+        if corpus_memory is not None and not (math.isfinite(corpus_memory) and corpus_memory > 0):
+            parser.error("--late-interaction-exact-max-corpus-memory-gib must be positive.")
     if args.command == "evaluate":
         _validate_all_target_args(args, parser)
         _validate_evaluation_scope_arg(args, parser)
@@ -1385,6 +1398,7 @@ def _apply_late_interaction_params(args: argparse.Namespace, value: dict[str, An
             "attend_to_expansion_tokens",
             "exact_document_batch_size",
             "exact_query_batch_size",
+            "exact_max_corpus_memory_gib",
         },
         path="params.late_interaction",
     )
@@ -1410,6 +1424,11 @@ def _apply_late_interaction_params(args: argparse.Namespace, value: dict[str, An
         args.late_interaction_exact_query_batch_size = _optional_positive_int_param(
             value["exact_query_batch_size"],
             "params.late_interaction.exact_query_batch_size",
+        )
+    if "exact_max_corpus_memory_gib" in value:
+        args.late_interaction_exact_max_corpus_memory_gib = _float_param(
+            value["exact_max_corpus_memory_gib"],
+            "params.late_interaction.exact_max_corpus_memory_gib",
         )
 
 

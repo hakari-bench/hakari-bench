@@ -24,20 +24,11 @@ def rank_candidate_subset_by_similarity(
     corpus_index_by_id = {corpus_id: index for index, corpus_id in enumerate(corpus_ids)}
     rankings: dict[str, list[str]] = {}
     for query_index, query_id in enumerate(query_ids):
-        candidate_indices: list[int] = []
-        candidate_ids: list[str] = []
-        seen: set[str] = set()
-        for candidate_id in candidates.get(query_id, []):
-            if candidate_id in seen:
-                continue
-            corpus_index = corpus_index_by_id.get(candidate_id)
-            if corpus_index is None:
-                continue
-            seen.add(candidate_id)
-            candidate_indices.append(corpus_index)
-            candidate_ids.append(candidate_id)
-            if rerank_top_n is not None and len(candidate_ids) >= rerank_top_n:
-                break
+        candidate_ids, candidate_indices = select_rerank_candidates(
+            candidates.get(query_id, []),
+            corpus_index_by_id=corpus_index_by_id,
+            rerank_top_n=rerank_top_n,
+        )
         if not candidate_ids:
             rankings[query_id] = []
             continue
@@ -50,6 +41,30 @@ def rank_candidate_subset_by_similarity(
         )
         rankings[query_id] = ranked[query_id]
     return rankings
+
+
+def select_rerank_candidates(
+    candidate_ids: list[str],
+    *,
+    corpus_index_by_id: dict[str, int],
+    rerank_top_n: int | None,
+) -> tuple[list[str], list[int]]:
+    """Return the deduplicated in-corpus candidates to rerank and their corpus indices."""
+    selected_ids: list[str] = []
+    selected_indices: list[int] = []
+    seen: set[str] = set()
+    for candidate_id in candidate_ids:
+        if candidate_id in seen:
+            continue
+        corpus_index = corpus_index_by_id.get(candidate_id)
+        if corpus_index is None:
+            continue
+        seen.add(candidate_id)
+        selected_ids.append(candidate_id)
+        selected_indices.append(corpus_index)
+        if rerank_top_n is not None and len(selected_ids) >= rerank_top_n:
+            break
+    return selected_ids, selected_indices
 
 
 def candidate_coverage_for_qrels(

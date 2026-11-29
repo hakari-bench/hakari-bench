@@ -44,6 +44,43 @@ dependency group. Do not mix `pylate`, `tf4-fa2`, and default groups in the same
 processes. Batch size may be reduced for throughput or memory stability, but it
 must not be treated as a score-changing model option.
 
+## Large Multi-Vector Corpora
+
+By default, exact MaxSim encodes the whole corpus and keeps every document token
+embedding in host memory before scoring. For high-dimensional or long-context
+multi-vector models this can need hundreds of gigabytes on long-document tasks.
+Set a memory budget to score the corpus in chunks instead:
+
+```bash
+uv run hakari-bench evaluate late-interaction \
+  --model MODEL_NAME \
+  --all \
+  --late-interaction-exact-max-corpus-memory-gib 16
+```
+
+Documents are encoded one batch at a time, longest first. When the next batch
+would not fit the budget, the held embeddings are scored against all queries and
+discarded. Only the query-by-document score matrices are kept, so retrieval,
+candidate reranking, and truncate variants use a single encoding pass and the
+model maximum length is unchanged.
+
+- The batches are the same as in the default path when the model orders inputs
+  by `_input_length` (SentenceTransformers does), so the embeddings and exact
+  MaxSim results match. Float rounding in the encoder can still reorder
+  near-ties if a backend batches differently.
+- The budget covers document embeddings only. The process also needs memory for
+  the model runtime, the dataset texts, and the score matrices. One batch is
+  always held, with a warning if it alone exceeds the budget.
+- The backend must return embeddings for the requested documents only. Keep them
+  in host memory (the default for PyLate and for
+  `examples.custom_backends.st_multivector:load_model`) so accelerator memory
+  does not grow with the chunk.
+- Scoring batches are also capped by padded document tokens, which keeps long
+  documents within accelerator memory at the default document batch size.
+- Only truncate embedding variants are supported, as for all late-interaction
+  runs. The setting is recorded in `config.late_interaction.exact` only when it
+  is used.
+
 ## Reviewed ColBERT Cards
 
 The reviewed cards currently include:
