@@ -1374,6 +1374,10 @@ def _to_late_interaction_tensor(embedding: Any, *, device: torch.device) -> torc
     return torch.as_tensor(np.asarray(embedding), dtype=torch.float32, device=device)
 
 
+# Upper bound on the similarity values held at once by exact MaxSim (1 GiB in float32).
+MAXSIM_MAX_SIMILARITY_CELLS = 1 << 28
+
+
 def _exact_maxsim_scores_for_queries(
     query_embeddings: list[torch.Tensor],
     document_embeddings: list[torch.Tensor],
@@ -1395,10 +1399,19 @@ def _exact_maxsim_scores_for_queries(
     valid_query_tokens = query_positions.unsqueeze(0) < query_lengths.unsqueeze(1)
     valid_doc_tokens = doc_positions.unsqueeze(0) < doc_lengths.unsqueeze(1)
 
+    # The similarity tensor has one value per (document, query, document token, query token),
+    # so long inputs are processed a slice of document tokens at a time.
+    pair_tokens = len(document_embeddings) * len(query_embeddings) * padded_queries.shape[1]
+    doc_step = max(1, MAXSIM_MAX_SIMILARITY_CELLS // max(1, pair_tokens))
+
     with torch.no_grad():
-        scores = torch.einsum("bth,qsh->bqts", padded_docs, padded_queries)
-        scores = scores.masked_fill(~valid_doc_tokens[:, None, :, None], -torch.inf)
-        maxsim = scores.max(dim=2).values
+        maxsim: torch.Tensor | None = None
+        for start in range(0, max(1, padded_docs.shape[1]), doc_step):
+            scores = torch.einsum("bth,qsh->bqts", padded_docs[:, start : start + doc_step], padded_queries)
+            scores = scores.masked_fill(~valid_doc_tokens[:, None, start : start + doc_step, None], -torch.inf)
+            slice_max = scores.max(dim=2).values
+            maxsim = slice_max if maxsim is None else torch.maximum(maxsim, slice_max)
+        assert maxsim is not None
         maxsim = maxsim.masked_fill(~valid_query_tokens[None, :, :], 0.0)
         return maxsim.sum(dim=2).T.detach().cpu()
 

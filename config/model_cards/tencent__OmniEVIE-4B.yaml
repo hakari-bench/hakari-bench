@@ -17,7 +17,7 @@ embedding:
 runtime:
   dtype: bf16
   attn_implementation: flash_attention_2
-  max_seq_length: 262144
+  max_seq_length: 32768
   trust_remote_code: false
   backend_library: sentence-transformers
   similarity_fn_name: maxsim
@@ -49,8 +49,10 @@ notes:
 - Use --model-loader examples.custom_backends.st_multivector:load_model with
   SentenceTransformers >=6.3.0 and Transformers >=5.13.1. FlashAttention 2 and the
   optimized FLA and causal-conv1d kernels are required for the evaluated runtime.
-- The checkpoint emits one 2048-dimensional vector per token and does not truncate
-  text documents. Full runs need --late-interaction-exact-max-corpus-memory-gib.
+- The checkpoint emits one 2048-dimensional vector per token and disables text
+  truncation (maximum position 262144). HAKARI truncates queries and documents at
+  32768 tokens because longer inputs do not fit a 32 GB accelerator. Full runs need
+  --late-interaction-exact-max-corpus-memory-gib.
 - The documented Matryoshka prefixes are renormalized by the provider; HAKARI
   late-interaction truncate variants do not renormalize, so only the native
   dimension is evaluated.

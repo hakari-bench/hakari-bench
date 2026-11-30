@@ -1,9 +1,11 @@
 from types import SimpleNamespace
 
 import pytest
+import sentence_transformers
 import torch
 
-from examples.custom_backends.st_multivector import HostMultiVectorBackend
+from examples.custom_backends.st_multivector import HostMultiVectorBackend, load_model
+from hakari_bench.models import ModelLoadConfig
 
 
 def _backend(calls: list) -> HostMultiVectorBackend:
@@ -47,3 +49,38 @@ def test_host_backend_forwards_prompt_options() -> None:
     _backend(calls).encode(["a"], is_query=True, batch_size=4, prompt_name="query_video")
 
     assert calls[0][2]["prompt_name"] == "query_video"
+
+
+class _FakeTransformer:
+    def __init__(self) -> None:
+        self.max_seq_length = 262_144
+        self.processing_kwargs = {"text": {"truncation": False}, "image": {"size": 1}}
+
+
+class _FakeMultiVectorEncoder:
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.transformer = _FakeTransformer()
+        self.prompts: dict[str, str] = {}
+
+    def __getitem__(self, index: int) -> _FakeTransformer:
+        assert index == 0
+        return self.transformer
+
+
+@pytest.mark.parametrize(
+    ("max_seq_length", "expected_length", "expected_truncation"),
+    [(None, 262_144, False), (32_768, 32_768, True)],
+)
+def test_host_backend_truncates_only_when_a_max_length_is_requested(
+    monkeypatch: pytest.MonkeyPatch,
+    max_seq_length: int | None,
+    expected_length: int,
+    expected_truncation: bool,
+) -> None:
+    monkeypatch.setattr(sentence_transformers, "MultiVectorEncoder", _FakeMultiVectorEncoder, raising=False)
+
+    backend = load_model(ModelLoadConfig(model_name_or_path="org/model", max_seq_length=max_seq_length))
+
+    assert backend.max_seq_length == expected_length
+    assert backend.model[0].max_seq_length == expected_length
+    assert backend.model[0].processing_kwargs == {"text": {"truncation": expected_truncation}, "image": {"size": 1}}

@@ -77,6 +77,9 @@ model maximum length is unchanged.
   does not grow with the chunk.
 - Scoring batches are also capped by padded document tokens, which keeps long
   documents within accelerator memory at the default document batch size.
+- Exact MaxSim, chunked or not, processes long documents a slice of document
+  tokens at a time, so one long document scored against many queries does not
+  need a similarity tensor of its full length.
 - Only truncate embedding variants are supported, as for all late-interaction
   runs. The setting is recorded in `config.late_interaction.exact` only when it
   is used.

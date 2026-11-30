@@ -1598,8 +1598,16 @@ gate are not evaluated. Use the reviewed card
 The checkpoint needs SentenceTransformers >=6.3.0 and Transformers >=5.13.1. Its
 backbone mixes linear and full attention; install FlashAttention 2 and the
 optimized FLA (`flash-linear-attention`) and causal-conv1d kernels, plus
-torchvision and Pillow for the processor. Text documents are not truncated, so
-long-document tasks need the corpus memory budget:
+torchvision and Pillow for the processor.
+
+The checkpoint disables text truncation, and benchmark corpora contain documents
+of up to about 2.6 million tokens, beyond the 262144-token maximum position.
+Those inputs do not fit a 32 GB accelerator, so the reviewed card truncates
+queries and documents at 32768 tokens (`runtime.max_seq_length`), a length in
+line with other long-context models on the leaderboard. This differs from the
+provider's untruncated configuration; scores on long-document tasks are not
+full-document scores. The custom loader applies the limit to the processor.
+Long-document tasks still need the corpus memory budget:
 
 ```bash
 PYTHONPATH=$PWD uv run --no-project --python /path/to/venv/bin/python \
@@ -1607,7 +1615,7 @@ PYTHONPATH=$PWD uv run --no-project --python /path/to/venv/bin/python \
   --model-card config/model_cards/tencent__OmniEVIE-4B.yaml \
   --params-json '{"model":{"loader":"examples.custom_backends.st_multivector:load_model"}}' \
   --all --device cuda:0 --batch-size 8 \
-  --late-interaction-exact-max-corpus-memory-gib 16
+  --late-interaction-exact-max-corpus-memory-gib 4
 ```
 
 The model card notes that batch size 1 gives exact reference embeddings, because

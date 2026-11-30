@@ -7,7 +7,7 @@ lazy so installations using the supported ST5 baseline can import other examples
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from hakari_bench.models import ModelLoadConfig, resolve_torch_dtype
 
@@ -26,7 +26,13 @@ class HostMultiVectorBackend:
                 "attn_implementation": config.attn_implementation,
             },
         )
-        self.max_seq_length = getattr(self.model[0], "max_seq_length", None)
+        transformer = cast(Any, self.model[0])
+        if config.max_seq_length is not None:
+            # A checkpoint may disable truncation, so setting the length alone would not apply it.
+            transformer.max_seq_length = config.max_seq_length
+            text_kwargs = {**transformer.processing_kwargs.get("text", {}), "truncation": True}
+            transformer.processing_kwargs = {**transformer.processing_kwargs, "text": text_kwargs}
+        self.max_seq_length = getattr(transformer, "max_seq_length", None)
         self.query_prefix = self.model.prompts.get("query", "")
         self.document_prefix = self.model.prompts.get("document", "")
         self.do_query_expansion = False

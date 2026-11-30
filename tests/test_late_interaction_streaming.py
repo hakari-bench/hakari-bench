@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from hakari_bench import evaluation
 from hakari_bench.evaluation import (
     LoadedIrDataset,
     TaskEvaluation,
@@ -236,3 +237,36 @@ def test_result_config_records_corpus_memory_budget_only_when_set() -> None:
     assert default["exact"] == {"doc_batch_size": 128, "query_batch_size": 8}
     assert streamed["exact"] == {"doc_batch_size": 128, "query_batch_size": 8, "max_corpus_memory_gib": 1.5}
     assert _late_interaction_config_from_args(_config_args())["exact"] == default["exact"]
+
+
+@pytest.mark.parametrize("max_cells", [1, 7, 60, 500])
+def test_exact_maxsim_splits_long_documents_without_changing_scores(
+    monkeypatch: pytest.MonkeyPatch, max_cells: int
+) -> None:
+    generator = torch.Generator().manual_seed(0)
+
+    def vectors(length: int) -> torch.Tensor:
+        return torch.randint(-3, 4, (length, DIM), generator=generator).float()
+
+    queries = [vectors(length) for length in (3, 1, 5)]
+    documents = [vectors(length) for length in (11, 2, 29, 1)]
+    expected = evaluation._exact_maxsim_scores_for_queries(queries, documents)
+
+    cells: list[int] = []
+    einsum = torch.einsum
+
+    def recording_einsum(equation: str, *operands: torch.Tensor) -> torch.Tensor:
+        result = einsum(equation, *operands)
+        cells.append(result.numel())
+        return result
+
+    monkeypatch.setattr(evaluation, "MAXSIM_MAX_SIMILARITY_CELLS", max_cells)
+    monkeypatch.setattr(torch, "einsum", recording_einsum)
+
+    actual = evaluation._exact_maxsim_scores_for_queries(queries, documents)
+
+    assert torch.equal(actual, expected)
+    # One document token against every padded query token of every pair is the smallest step.
+    smallest_step = len(documents) * len(queries) * 5
+    assert max(cells) <= max(max_cells, smallest_step)
+    assert len(cells) > 1
