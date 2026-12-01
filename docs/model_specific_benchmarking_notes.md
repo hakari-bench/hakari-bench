@@ -1585,3 +1585,60 @@ it as non-commercial. HAKARI-Bench has no Twi tasks, so the run measures
 English and cross-lingual transfer from a Twi-focused model.
 
 The completed 563-task run used batch size 64 for every task.
+
+## Tencent OmniEVIE-4B
+
+`tencent/OmniEVIE-4B` is a multimodal multi-vector retriever on a Qwen3.5-4B
+backbone. HAKARI-Bench evaluates its text retrieval with the uncompressed
+SentenceTransformers `MultiVectorEncoder`: one 2048-dimensional vector per
+token and exact MaxSim. The provider's compressed int8 index and query saliency
+gate are not evaluated. Use the reviewed card
+`config/model_cards/tencent__OmniEVIE-4B.yaml`.
+
+The checkpoint needs SentenceTransformers >=6.3.0 and Transformers >=5.13.1. Its
+backbone mixes linear and full attention; install FlashAttention 2 and the
+optimized FLA (`flash-linear-attention`) and causal-conv1d kernels, plus
+torchvision and Pillow for the processor.
+
+The checkpoint disables text truncation, and benchmark corpora contain documents
+of up to about 2.6 million tokens, beyond the 262144-token maximum position.
+Those inputs do not fit a 32 GB accelerator, so the reviewed card truncates
+queries and documents at 32768 tokens (`runtime.max_seq_length`), a length in
+line with other long-context models on the leaderboard. This differs from the
+provider's untruncated configuration; scores on long-document tasks are not
+full-document scores. The custom loader applies the limit to the processor.
+SentenceTransformers treats a string that is only a media URL or media file path
+as that medium. The custom loader therefore passes every query and document as an
+explicit text input, which tokenizes ordinary strings identically and keeps URL-only
+documents (present in `NanoVNMTEB/touche2020_vn`) as text.
+
+Long-document tasks still need the corpus memory budget:
+
+```bash
+PYTHONPATH=$PWD uv run --no-project --python /path/to/venv/bin/python \
+  python -m hakari_bench.cli evaluate from-model-card \
+  --model-card config/model_cards/tencent__OmniEVIE-4B.yaml \
+  --params-json '{"model":{"loader":"examples.custom_backends.st_multivector:load_model"}}' \
+  --all --device cuda:0 --batch-size 8 \
+  --late-interaction-exact-max-corpus-memory-gib 4
+```
+
+The completed 563-task run on a 32 GB RTX 5090 with a 24 GiB host memory cap used
+batch size 8 for 450 tasks, 2 for 103 and 1 for 10, reducing it only after a failure
+at the larger size. No task needed a maximum length below 32768. Of its result
+files, 87 record `max_seq_length` 32768 and 476 record 262144: the latter ran
+before truncation was enabled and have no query or document longer than 32768
+tokens (at most 31636 before the chat template adds 10), so they were not re-run.
+See results PR
+[#57](https://huggingface.co/datasets/hakari-bench/results/discussions/57).
+
+The model card notes that batch size 1 gives exact reference embeddings, because
+left padding slightly perturbs the linear-attention layers. The official text
+example scores matched within 0.1 at batch sizes 1 and 8. Record the batch size
+and reduce it before changing the model's maximum length.
+
+The documented Matryoshka prefixes are renormalized by the provider, while
+HAKARI late-interaction truncate variants do not renormalize, so evaluate the
+native dimension only. The safetensors header total is 5244928 larger than the
+loaded model because it includes an unused `custom_text_proj` head.
+

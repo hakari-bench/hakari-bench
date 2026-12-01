@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import logging
 import os
 import re
 import sys
@@ -23,6 +24,9 @@ from hakari_bench.metrics import compute_ir_metrics
 from hakari_bench.model_protocols import validate_model_capabilities
 from hakari_bench.scoring import candidate_coverage_for_qrels
 from hakari_bench.scoring import rank_candidate_subset_by_similarity
+from hakari_bench.scoring import select_rerank_candidates
+
+LOGGER = logging.getLogger(__name__)
 
 QuantizationPrecision = Literal["int8", "binary"]
 TORCH_SCORE_REPRESENTATION = "torch_exact"
@@ -565,6 +569,7 @@ def evaluate_late_interaction_task(
     device: str | None,
     exact_doc_batch_size: int = 128,
     exact_query_batch_size: int = 8,
+    exact_max_corpus_embedding_bytes: int | None = None,
     aggregate_metric: str = "ndcg@10",
     embedding_variants: list[dict[str, Any]] | None = None,
     rerank_top_n: int | None = DEFAULT_RERANK_TOP_K,
@@ -579,6 +584,10 @@ def evaluate_late_interaction_task(
         raise ValueError("Late-interaction exact doc batch size must be positive.")
     if exact_query_batch_size <= 0:
         raise ValueError("Late-interaction exact query batch size must be positive.")
+    if exact_max_corpus_embedding_bytes is not None:
+        if exact_max_corpus_embedding_bytes <= 0:
+            raise ValueError("Late-interaction corpus embedding memory budget must be positive.")
+        _validate_streamed_late_interaction_variants(embedding_variants or [])
 
     query_ids = list(dataset.queries)
     corpus_ids = list(dataset.corpus)
@@ -598,34 +607,57 @@ def evaluate_late_interaction_task(
     )
     query_seconds = time.perf_counter() - query_start
 
-    corpus_start = time.perf_counter()
-    corpus_embeddings = _encode_late_interaction(
-        model,
-        sentences=corpus_texts,
-        batch_size=batch_size,
-        show_progress=show_progress,
-        prompt=corpus_prompt,
-        prompt_name=corpus_prompt_name,
-        is_query=False,
-        extra_kwargs=_role_encode_kwargs(encode_kwargs, corpus_encode_kwargs),
-    )
-    corpus_seconds = time.perf_counter() - corpus_start
-
     ranking_depth = min(LATE_INTERACTION_RANKING_DEPTH, len(corpus_ids))
-    score_start = time.perf_counter()
-    rankings = _rank_late_interaction_exact_maxsim(
-        query_ids=query_ids,
-        corpus_ids=corpus_ids,
-        query_embeddings=query_embeddings,
-        corpus_embeddings=corpus_embeddings,
-        top_k=ranking_depth,
-        doc_batch_size=exact_doc_batch_size,
-        query_batch_size=exact_query_batch_size,
-        device=device,
-        show_progress=show_progress,
-    )
-    score_seconds = time.perf_counter() - score_start
-    index_payload = {
+    corpus: _LateInteractionCorpus
+    if exact_max_corpus_embedding_bytes is None:
+        corpus_start = time.perf_counter()
+        corpus_embeddings = _encode_late_interaction(
+            model,
+            sentences=corpus_texts,
+            batch_size=batch_size,
+            show_progress=show_progress,
+            prompt=corpus_prompt,
+            prompt_name=corpus_prompt_name,
+            is_query=False,
+            extra_kwargs=_role_encode_kwargs(encode_kwargs, corpus_encode_kwargs),
+        )
+        corpus_seconds = time.perf_counter() - corpus_start
+        corpus = _InMemoryLateInteractionCorpus(
+            query_ids=query_ids,
+            corpus_ids=corpus_ids,
+            query_embeddings=query_embeddings,
+            corpus_embeddings=corpus_embeddings,
+            doc_batch_size=exact_doc_batch_size,
+            query_batch_size=exact_query_batch_size,
+            device=device,
+            show_progress=show_progress,
+        )
+        score_start = time.perf_counter()
+        rankings = corpus.rank(None, top_k=ranking_depth)
+        score_seconds = time.perf_counter() - score_start
+    else:
+        corpus = _score_streamed_late_interaction_corpus(
+            model=model,
+            query_ids=query_ids,
+            corpus_ids=corpus_ids,
+            corpus_texts=corpus_texts,
+            query_embeddings=query_embeddings,
+            max_corpus_embedding_bytes=exact_max_corpus_embedding_bytes,
+            variants=embedding_variants or [],
+            batch_size=batch_size,
+            show_progress=show_progress,
+            prompt=corpus_prompt,
+            prompt_name=corpus_prompt_name,
+            extra_kwargs=_role_encode_kwargs(encode_kwargs, corpus_encode_kwargs),
+            doc_batch_size=exact_doc_batch_size,
+            query_batch_size=exact_query_batch_size,
+            device=device,
+        )
+        corpus_seconds = corpus.encode_seconds
+        score_start = time.perf_counter()
+        rankings = corpus.rank(None, top_k=ranking_depth)
+        score_seconds = corpus.score_seconds[None] + time.perf_counter() - score_start
+    index_payload: dict[str, Any] = {
         "backend": "exact",
         "library": "torch",
         "index_type": "none",
@@ -637,6 +669,8 @@ def evaluate_late_interaction_task(
             "retrieve_seconds": float(score_seconds),
         },
     }
+    if isinstance(corpus, _StreamedLateInteractionCorpus):
+        index_payload["corpus_streaming"] = corpus.streaming_metadata()
     score_name = "late_interaction_exact_maxsim"
     distance_name = "exact_maxsim"
 
@@ -651,12 +685,10 @@ def evaluate_late_interaction_task(
     metric_seconds = time.perf_counter() - metric_start
     aggregate_metric_value = _aggregate_metric_value_for(metrics, aggregate_metric)
     reranking_scoring = _score_late_interaction_candidate_reranking(
-        query_ids=query_ids,
-        corpus_ids=corpus_ids,
+        corpus=corpus,
+        variant=None,
         qrels=dataset.qrels,
         evaluator_name=dataset.evaluator_name,
-        query_embeddings=query_embeddings,
-        corpus_embeddings=corpus_embeddings,
         score_name=score_name,
         variant_name=None,
         aggregate_metric=aggregate_metric,
@@ -664,9 +696,6 @@ def evaluate_late_interaction_task(
         rerank_top_n=rerank_top_n,
         candidate_ranking_name=candidate_ranking_name,
         metric_names=metric_names,
-        exact_doc_batch_size=exact_doc_batch_size,
-        exact_query_batch_size=exact_query_batch_size,
-        device=device,
     )
     reranking_evaluation = cast(dict[str, Any], reranking_scoring["reranking_evaluation"])
     rerank_score_seconds = float(reranking_scoring["score_seconds"])
@@ -684,8 +713,8 @@ def evaluate_late_interaction_task(
     embedding_evaluation = _embedding_evaluation_payload(
         name="base",
         transform={"type": "identity", "algorithm": "none", "parameters": {}},
-        embedding_dimensions=_embedding_dimensions(query_embeddings, corpus_embeddings),
-        embedding_metadata=_embedding_metadata(query_embeddings, corpus_embeddings),
+        embedding_dimensions=corpus.embedding_dimensions(None),
+        embedding_metadata=corpus.embedding_metadata(None),
         scoring={
             "distance_evaluations": [
                 {
@@ -731,32 +760,16 @@ def evaluate_late_interaction_task(
     variant_rerank_metric_seconds = 0.0
     for variant in embedding_variants or []:
         variant_name = str(variant["name"])
-        noop_truncate_dim = _noop_truncate_variant_dim(
-            variant=variant,
-            query_embeddings=query_embeddings,
-            corpus_embeddings=corpus_embeddings,
-        )
+        noop_truncate_dim = corpus.noop_truncate_dim(variant)
         if noop_truncate_dim is not None:
             _warn_skipped_noop_truncate_variant(variant_name=variant_name, dim=noop_truncate_dim)
             continue
-        variant_query_embeddings, variant_corpus_embeddings = _apply_embedding_variant_pair(
-            query_embeddings=query_embeddings,
-            corpus_embeddings=corpus_embeddings,
-            variant=variant,
-        )
+        corpus.prepare(variant)
         variant_score_start = time.perf_counter()
-        variant_rankings = _rank_late_interaction_exact_maxsim(
-            query_ids=query_ids,
-            corpus_ids=corpus_ids,
-            query_embeddings=variant_query_embeddings,
-            corpus_embeddings=variant_corpus_embeddings,
-            top_k=ranking_depth,
-            doc_batch_size=exact_doc_batch_size,
-            query_batch_size=exact_query_batch_size,
-            device=device,
-            show_progress=show_progress,
-        )
+        variant_rankings = corpus.rank(variant, top_k=ranking_depth)
         variant_score_elapsed = time.perf_counter() - variant_score_start
+        if isinstance(corpus, _StreamedLateInteractionCorpus):
+            variant_score_elapsed += corpus.score_seconds[variant_name]
         variant_score_seconds += variant_score_elapsed
 
         variant_metric_start = time.perf_counter()
@@ -772,12 +785,10 @@ def evaluate_late_interaction_task(
         variant_metric_seconds += variant_metric_elapsed
         variant_aggregate_metric_value = _aggregate_metric_value_for(variant_metrics, aggregate_metric)
         variant_reranking_scoring = _score_late_interaction_candidate_reranking(
-            query_ids=query_ids,
-            corpus_ids=corpus_ids,
+            corpus=corpus,
+            variant=variant,
             qrels=dataset.qrels,
             evaluator_name=dataset.evaluator_name,
-            query_embeddings=variant_query_embeddings,
-            corpus_embeddings=variant_corpus_embeddings,
             score_name=variant_score_name,
             variant_name=variant_name,
             aggregate_metric=aggregate_metric,
@@ -785,17 +796,14 @@ def evaluate_late_interaction_task(
             rerank_top_n=rerank_top_n,
             candidate_ranking_name=candidate_ranking_name,
             metric_names=metric_names,
-            exact_doc_batch_size=exact_doc_batch_size,
-            exact_query_batch_size=exact_query_batch_size,
-            device=device,
         )
         variant_rerank_score_seconds += float(variant_reranking_scoring["score_seconds"])
         variant_rerank_metric_seconds += float(variant_reranking_scoring["metric_seconds"])
         variant_evaluation = _embedding_evaluation_payload(
             name=variant_name,
             transform=dict(variant["transform"]),
-            embedding_dimensions=_embedding_dimensions(variant_query_embeddings, variant_corpus_embeddings),
-            embedding_metadata=_embedding_metadata(variant_query_embeddings, variant_corpus_embeddings),
+            embedding_dimensions=corpus.embedding_dimensions(variant),
+            embedding_metadata=corpus.embedding_metadata(variant),
             scoring={
                 "distance_evaluations": [
                     {
@@ -961,12 +969,400 @@ def _rank_late_interaction_exact_maxsim(
             )
             all_scores[query_start:query_end, doc_start:doc_end] = scores
 
+    return _rankings_from_score_matrix(query_ids=query_ids, corpus_ids=corpus_ids, scores=all_scores, top_k=top_k)
+
+
+def _rankings_from_score_matrix(
+    *,
+    query_ids: list[str],
+    corpus_ids: list[str],
+    scores: torch.Tensor,
+    top_k: int,
+) -> dict[str, list[str]]:
     rankings: dict[str, list[str]] = {}
     for query_index, query_id in enumerate(query_ids):
-        query_scores = all_scores[query_index].tolist()
+        query_scores = scores[query_index].tolist()
         ranked_indices = sorted(range(len(corpus_ids)), key=lambda index: (-query_scores[index], corpus_ids[index]))
         rankings[query_id] = [corpus_ids[index] for index in ranked_indices[:top_k]]
     return rankings
+
+
+class _InMemoryLateInteractionCorpus:
+    """Exact MaxSim over document embeddings that are all held at once."""
+
+    def __init__(
+        self,
+        *,
+        query_ids: list[str],
+        corpus_ids: list[str],
+        query_embeddings: Any,
+        corpus_embeddings: Any,
+        doc_batch_size: int,
+        query_batch_size: int,
+        device: str | None,
+        show_progress: bool,
+    ) -> None:
+        self.query_ids = query_ids
+        self.corpus_ids = corpus_ids
+        self.query_embeddings = query_embeddings
+        self.corpus_embeddings = corpus_embeddings
+        self.doc_batch_size = doc_batch_size
+        self.query_batch_size = query_batch_size
+        self.device = device
+        self.show_progress = show_progress
+        self._variant_embeddings: dict[str, tuple[Any, Any]] = {}
+
+    def prepare(self, variant: dict[str, Any]) -> None:
+        self._variant_embeddings = {
+            str(variant["name"]): _apply_embedding_variant_pair(
+                query_embeddings=self.query_embeddings,
+                corpus_embeddings=self.corpus_embeddings,
+                variant=variant,
+            )
+        }
+
+    def _embeddings(self, variant: dict[str, Any] | None) -> tuple[Any, Any]:
+        if variant is None:
+            return self.query_embeddings, self.corpus_embeddings
+        return self._variant_embeddings[str(variant["name"])]
+
+    def noop_truncate_dim(self, variant: dict[str, Any]) -> int | None:
+        return _noop_truncate_variant_dim(
+            variant=variant,
+            query_embeddings=self.query_embeddings,
+            corpus_embeddings=self.corpus_embeddings,
+        )
+
+    def rank(self, variant: dict[str, Any] | None, *, top_k: int) -> dict[str, list[str]]:
+        query_embeddings, corpus_embeddings = self._embeddings(variant)
+        return _rank_late_interaction_exact_maxsim(
+            query_ids=self.query_ids,
+            corpus_ids=self.corpus_ids,
+            query_embeddings=query_embeddings,
+            corpus_embeddings=corpus_embeddings,
+            top_k=top_k,
+            doc_batch_size=self.doc_batch_size,
+            query_batch_size=self.query_batch_size,
+            device=self.device,
+            show_progress=self.show_progress,
+        )
+
+    def rank_candidates(
+        self,
+        variant: dict[str, Any] | None,
+        *,
+        candidates: dict[str, list[str]],
+        rerank_top_n: int | None,
+    ) -> dict[str, list[str]]:
+        query_embeddings, corpus_embeddings = self._embeddings(variant)
+        return _rank_candidate_subset_by_late_interaction_exact_maxsim(
+            query_ids=self.query_ids,
+            corpus_ids=self.corpus_ids,
+            query_embeddings=query_embeddings,
+            corpus_embeddings=corpus_embeddings,
+            candidates=candidates,
+            rerank_top_n=rerank_top_n,
+            exact_doc_batch_size=self.doc_batch_size,
+            exact_query_batch_size=self.query_batch_size,
+            device=self.device,
+        )
+
+    def embedding_dimensions(self, variant: dict[str, Any] | None) -> dict[str, int | None]:
+        return _embedding_dimensions(*self._embeddings(variant))
+
+    def embedding_metadata(self, variant: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _embedding_metadata(*self._embeddings(variant))
+
+
+class _StreamedLateInteractionCorpus:
+    """Exact MaxSim scores of a corpus whose embeddings were scored chunk by chunk and discarded.
+
+    Only the score matrices, the per-document token counts, and one row of each
+    representation (for dimension and dtype metadata) are retained. Matrices are
+    keyed by variant name, with ``None`` for the unmodified embeddings.
+    """
+
+    def __init__(
+        self,
+        *,
+        query_ids: list[str],
+        corpus_ids: list[str],
+        query_embeddings: Any,
+        max_corpus_embedding_bytes: int,
+    ) -> None:
+        self.query_ids = query_ids
+        self.corpus_ids = corpus_ids
+        self.query_embeddings = query_embeddings
+        self.max_corpus_embedding_bytes = max_corpus_embedding_bytes
+        self.scores: dict[str | None, torch.Tensor] = {}
+        self.score_seconds: dict[str | None, float] = {}
+        self.variant_queries: dict[str | None, Any] = {None: query_embeddings}
+        self.token_counts: list[int] = []
+        self.dims: dict[str | None, int] = {}
+        self.value_dtype: str | None = None
+        self.noop_dims: dict[str, int] = {}
+        self.encode_seconds = 0.0
+        self.chunk_count = 0
+        self.peak_corpus_embedding_bytes = 0
+
+    def prepare(self, variant: dict[str, Any]) -> None:
+        del variant
+
+    def noop_truncate_dim(self, variant: dict[str, Any]) -> int | None:
+        return self.noop_dims.get(str(variant["name"]))
+
+    def _key(self, variant: dict[str, Any] | None) -> str | None:
+        return None if variant is None else str(variant["name"])
+
+    def rank(self, variant: dict[str, Any] | None, *, top_k: int) -> dict[str, list[str]]:
+        return _rankings_from_score_matrix(
+            query_ids=self.query_ids,
+            corpus_ids=self.corpus_ids,
+            scores=self.scores[self._key(variant)],
+            top_k=top_k,
+        )
+
+    def rank_candidates(
+        self,
+        variant: dict[str, Any] | None,
+        *,
+        candidates: dict[str, list[str]],
+        rerank_top_n: int | None,
+    ) -> dict[str, list[str]]:
+        if rerank_top_n is not None and rerank_top_n <= 0:
+            raise ValueError("rerank_top_n must be positive.")
+        scores = self.scores[self._key(variant)]
+        corpus_index_by_id = {corpus_id: index for index, corpus_id in enumerate(self.corpus_ids)}
+        rankings: dict[str, list[str]] = {}
+        for query_index, query_id in enumerate(self.query_ids):
+            candidate_ids, indices = select_rerank_candidates(
+                candidates.get(query_id, []),
+                corpus_index_by_id=corpus_index_by_id,
+                rerank_top_n=rerank_top_n,
+            )
+            rankings[query_id] = (
+                _rankings_from_score_matrix(
+                    query_ids=[query_id],
+                    corpus_ids=candidate_ids,
+                    scores=scores[query_index, indices].unsqueeze(0),
+                    top_k=len(candidate_ids),
+                )[query_id]
+                if candidate_ids
+                else []
+            )
+        return rankings
+
+    def embedding_dimensions(self, variant: dict[str, Any] | None) -> dict[str, int | None]:
+        query_dim = _embedding_dimension(self.variant_queries[self._key(variant)])
+        corpus_dim = self.dims[self._key(variant)]
+        if query_dim == corpus_dim:
+            return {"dim": query_dim}
+        return {"query_dim": query_dim, "corpus_dim": corpus_dim}
+
+    def embedding_metadata(self, variant: dict[str, Any] | None) -> dict[str, Any]:
+        dim = self.dims[self._key(variant)]
+        corpus_metadata = {
+            "shape": [len(self.token_counts), max(self.token_counts, default=0), dim],
+            **_late_interaction_token_stats(self.token_counts, value_dtype=self.value_dtype),
+        }
+        return {
+            "representation_type": "late_interaction",
+            "dimension_format": "multi_vector",
+            "dimensions": self.embedding_dimensions(variant),
+            "query": _embedding_side_metadata(self.variant_queries[self._key(variant)]),
+            "corpus": corpus_metadata,
+        }
+
+    def streaming_metadata(self) -> dict[str, int]:
+        return {
+            "max_corpus_embedding_bytes": self.max_corpus_embedding_bytes,
+            "chunk_count": self.chunk_count,
+            "peak_corpus_embedding_bytes": self.peak_corpus_embedding_bytes,
+        }
+
+
+_LateInteractionCorpus = _InMemoryLateInteractionCorpus | _StreamedLateInteractionCorpus
+
+# Upper bound on padded document tokens in one streamed scoring batch. Long documents would
+# otherwise exhaust accelerator memory at the default document batch size.
+STREAMED_MAXSIM_MAX_PADDED_DOC_TOKENS = 131_072
+# Headroom for the next batch when deciding whether it still fits the memory budget.
+_STREAMED_NEXT_BATCH_MARGIN = 1.2
+
+
+def _validate_streamed_late_interaction_variants(variants: list[dict[str, Any]]) -> None:
+    for variant in variants:
+        steps = variant.get("transform", {}).get("steps")
+        if not isinstance(steps, list) or any(step.get("type") != "truncate" for step in steps):
+            raise ValueError(
+                "Streamed late-interaction scoring supports only truncate embedding variants, "
+                f"got {variant.get('name')!r}."
+            )
+
+
+def _score_streamed_late_interaction_corpus(
+    *,
+    model: Any,
+    query_ids: list[str],
+    corpus_ids: list[str],
+    corpus_texts: list[str],
+    query_embeddings: Any,
+    max_corpus_embedding_bytes: int,
+    variants: list[dict[str, Any]],
+    batch_size: int,
+    show_progress: bool,
+    prompt: str | None,
+    prompt_name: str | None,
+    extra_kwargs: dict[str, Any],
+    doc_batch_size: int,
+    query_batch_size: int,
+    device: str | None,
+) -> _StreamedLateInteractionCorpus:
+    corpus = _StreamedLateInteractionCorpus(
+        query_ids=query_ids,
+        corpus_ids=corpus_ids,
+        query_embeddings=query_embeddings,
+        max_corpus_embedding_bytes=max_corpus_embedding_bytes,
+    )
+    score_device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    _ensure_late_interaction_encode_compat(model)
+    length = getattr(model, "_input_length", len)
+    # Longest first, as SentenceTransformers orders a whole corpus before batching it.
+    order = sorted(range(len(corpus_texts)), key=lambda index: -length(corpus_texts[index]))
+
+    held_embeddings: list[Any] = []
+    held_indices: list[int] = []
+    held_bytes = 0
+    progress = tqdm(total=len(order), desc="Streamed MaxSim documents", disable=not show_progress)
+    for start in range(0, len(order), batch_size):
+        indices = order[start : start + batch_size]
+        encode_start = time.perf_counter()
+        embeddings = list(
+            _encode_late_interaction(
+                model,
+                sentences=[corpus_texts[index] for index in indices],
+                batch_size=batch_size,
+                show_progress=False,
+                prompt=prompt,
+                prompt_name=prompt_name,
+                is_query=False,
+                extra_kwargs=extra_kwargs,
+            )
+        )
+        corpus.encode_seconds += time.perf_counter() - encode_start
+        if len(embeddings) != len(indices):
+            raise ValueError(f"Expected {len(indices)} document embeddings, got {len(embeddings)}.")
+
+        batch_bytes = sum(_element_size(embedding) * int(np.prod(embedding.shape)) for embedding in embeddings)
+        if batch_bytes > max_corpus_embedding_bytes:
+            LOGGER.warning(
+                "A batch of %d document embeddings (%d bytes) exceeds the corpus embedding memory budget "
+                "of %d bytes. Reduce the batch size or raise the budget.",
+                len(indices),
+                batch_bytes,
+                max_corpus_embedding_bytes,
+            )
+        held_embeddings.extend(embeddings)
+        held_indices.extend(indices)
+        held_bytes += batch_bytes
+        corpus.peak_corpus_embedding_bytes = max(corpus.peak_corpus_embedding_bytes, held_bytes)
+
+        # Documents only get shorter, so the batch just encoded bounds the size of the next one.
+        next_batch_fits = held_bytes + batch_bytes * _STREAMED_NEXT_BATCH_MARGIN <= max_corpus_embedding_bytes
+        if start + batch_size >= len(order) or not next_batch_fits:
+            _score_streamed_chunk(
+                corpus,
+                held_embeddings,
+                held_indices,
+                variants=variants,
+                doc_batch_size=doc_batch_size,
+                query_batch_size=query_batch_size,
+                device=score_device,
+            )
+            corpus.chunk_count += 1
+            held_embeddings, held_indices, held_bytes = [], [], 0
+        progress.update(len(indices))
+    progress.close()
+    return corpus
+
+
+def _score_streamed_chunk(
+    corpus: _StreamedLateInteractionCorpus,
+    embeddings: list[Any],
+    indices: list[int],
+    *,
+    variants: list[dict[str, Any]],
+    doc_batch_size: int,
+    query_batch_size: int,
+    device: torch.device,
+) -> None:
+    token_counts = [int(embedding.shape[0]) for embedding in embeddings]
+    if corpus.value_dtype is None:
+        corpus.value_dtype = str(embeddings[0].dtype)
+        for variant in variants:
+            noop_dim = _noop_truncate_variant_dim(
+                variant=variant,
+                query_embeddings=corpus.query_embeddings,
+                corpus_embeddings=embeddings,
+            )
+            if noop_dim is not None:
+                corpus.noop_dims[str(variant["name"])] = noop_dim
+    corpus.token_counts.extend(token_counts)
+
+    for variant in [None, *variants]:
+        key = None if variant is None else str(variant["name"])
+        if key in corpus.noop_dims:
+            continue
+        score_start = time.perf_counter()
+        if variant is None:
+            query_embeddings, document_embeddings = corpus.query_embeddings, embeddings
+        else:
+            query_embeddings, document_embeddings = _apply_embedding_variant_pair(
+                query_embeddings=corpus.query_embeddings,
+                corpus_embeddings=embeddings,
+                variant=variant,
+            )
+            corpus.variant_queries[key] = query_embeddings
+        corpus.dims[key] = int(document_embeddings[0].shape[-1])
+        if key not in corpus.scores:
+            corpus.scores[key] = torch.empty((len(corpus.query_ids), len(corpus.corpus_ids)), dtype=torch.float32)
+        query_tensors = [_to_late_interaction_tensor(embedding, device=device) for embedding in query_embeddings]
+
+        for batch_start, batch_end in _streamed_score_batches(token_counts, doc_batch_size=doc_batch_size):
+            documents = [
+                _to_late_interaction_tensor(embedding, device=device)
+                for embedding in document_embeddings[batch_start:batch_end]
+            ]
+            columns = indices[batch_start:batch_end]
+            for query_start in range(0, len(query_tensors), query_batch_size):
+                scores = _exact_maxsim_scores_for_queries(
+                    query_tensors[query_start : query_start + query_batch_size],
+                    documents,
+                )
+                corpus.scores[key][query_start : query_start + scores.shape[0], columns] = scores
+        corpus.score_seconds[key] = corpus.score_seconds.get(key, 0.0) + time.perf_counter() - score_start
+
+
+def _streamed_score_batches(token_counts: list[int], *, doc_batch_size: int) -> list[tuple[int, int]]:
+    batches: list[tuple[int, int]] = []
+    start = 0
+    longest = 0
+    for index, count in enumerate(token_counts):
+        padded_tokens = max(longest, count) * (index - start + 1)
+        if index > start and (index - start >= doc_batch_size or padded_tokens > STREAMED_MAXSIM_MAX_PADDED_DOC_TOKENS):
+            batches.append((start, index))
+            start = index
+            longest = 0
+        longest = max(longest, count)
+    if token_counts:
+        batches.append((start, len(token_counts)))
+    return batches
+
+
+def _element_size(embedding: Any) -> int:
+    if isinstance(embedding, torch.Tensor):
+        return embedding.element_size()
+    return np.asarray(embedding).itemsize
 
 
 def _to_late_interaction_tensor(embedding: Any, *, device: torch.device) -> torch.Tensor:
@@ -976,6 +1372,10 @@ def _to_late_interaction_tensor(embedding: Any, *, device: torch.device) -> torc
             tensor = tensor.float()
         return tensor.to(device=device, dtype=torch.float32)
     return torch.as_tensor(np.asarray(embedding), dtype=torch.float32, device=device)
+
+
+# Upper bound on the similarity values held at once by exact MaxSim (1 GiB in float32).
+MAXSIM_MAX_SIMILARITY_CELLS = 1 << 28
 
 
 def _exact_maxsim_scores_for_queries(
@@ -999,10 +1399,19 @@ def _exact_maxsim_scores_for_queries(
     valid_query_tokens = query_positions.unsqueeze(0) < query_lengths.unsqueeze(1)
     valid_doc_tokens = doc_positions.unsqueeze(0) < doc_lengths.unsqueeze(1)
 
+    # The similarity tensor has one value per (document, query, document token, query token),
+    # so long inputs are processed a slice of document tokens at a time.
+    pair_tokens = len(document_embeddings) * len(query_embeddings) * padded_queries.shape[1]
+    doc_step = max(1, MAXSIM_MAX_SIMILARITY_CELLS // max(1, pair_tokens))
+
     with torch.no_grad():
-        scores = torch.einsum("bth,qsh->bqts", padded_docs, padded_queries)
-        scores = scores.masked_fill(~valid_doc_tokens[:, None, :, None], -torch.inf)
-        maxsim = scores.max(dim=2).values
+        maxsim: torch.Tensor | None = None
+        for start in range(0, max(1, padded_docs.shape[1]), doc_step):
+            scores = torch.einsum("bth,qsh->bqts", padded_docs[:, start : start + doc_step], padded_queries)
+            scores = scores.masked_fill(~valid_doc_tokens[:, None, start : start + doc_step, None], -torch.inf)
+            slice_max = scores.max(dim=2).values
+            maxsim = slice_max if maxsim is None else torch.maximum(maxsim, slice_max)
+        assert maxsim is not None
         maxsim = maxsim.masked_fill(~valid_query_tokens[None, :, :], 0.0)
         return maxsim.sum(dim=2).T.detach().cpu()
 
@@ -1684,12 +2093,10 @@ def _rank_candidate_subset_by_similarity(
 
 def _score_late_interaction_candidate_reranking(
     *,
-    query_ids: list[str],
-    corpus_ids: list[str],
+    corpus: _LateInteractionCorpus,
+    variant: dict[str, Any] | None,
     qrels: dict[str, set[str]],
     evaluator_name: str,
-    query_embeddings: Any,
-    corpus_embeddings: Any,
     score_name: str,
     variant_name: str | None,
     aggregate_metric: str,
@@ -1697,9 +2104,6 @@ def _score_late_interaction_candidate_reranking(
     rerank_top_n: int | None,
     candidate_ranking_name: str | None,
     metric_names: Sequence[str] | None,
-    exact_doc_batch_size: int,
-    exact_query_batch_size: int,
-    device: str | None,
 ) -> dict[str, Any]:
     if candidates is None:
         skipped = _candidate_reranking_evaluation(
@@ -1735,17 +2139,7 @@ def _score_late_interaction_candidate_reranking(
     )
     rerank_score_name = f"{score_name}_{candidate_label}_top{effective_rerank_top_n}_rerank"
     score_start = time.perf_counter()
-    rerank_rankings = _rank_candidate_subset_by_late_interaction_exact_maxsim(
-        query_ids=query_ids,
-        corpus_ids=corpus_ids,
-        query_embeddings=query_embeddings,
-        corpus_embeddings=corpus_embeddings,
-        candidates=candidates,
-        rerank_top_n=rerank_top_n,
-        exact_doc_batch_size=exact_doc_batch_size,
-        exact_query_batch_size=exact_query_batch_size,
-        device=device,
-    )
+    rerank_rankings = corpus.rank_candidates(variant, candidates=candidates, rerank_top_n=rerank_top_n)
     score_seconds = time.perf_counter() - score_start
 
     metric_start = time.perf_counter()
@@ -2781,8 +3175,17 @@ def _late_interaction_embedding_stats(embeddings: Any) -> dict[str, Any]:
             token_counts.append(int(shape[0]))
         if value_dtype is None and hasattr(embedding, "dtype"):
             value_dtype = str(embedding.dtype)
+    return _late_interaction_token_stats(token_counts, value_dtype=value_dtype, sequence_count=len(embeddings))
+
+
+def _late_interaction_token_stats(
+    token_counts: list[int],
+    *,
+    value_dtype: str | None,
+    sequence_count: int | None = None,
+) -> dict[str, Any]:
     metadata: dict[str, Any] = {
-        "sequence_count": len(embeddings),
+        "sequence_count": len(token_counts) if sequence_count is None else sequence_count,
         "token_count_min": int(np.min(token_counts)) if token_counts else 0,
         "token_count_mean": float(np.mean(token_counts)) if token_counts else 0.0,
         "token_count_median": float(np.median(token_counts)) if token_counts else 0.0,
