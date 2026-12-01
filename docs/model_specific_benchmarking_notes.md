@@ -1623,6 +1623,15 @@ PYTHONPATH=$PWD uv run --no-project --python /path/to/venv/bin/python \
   --late-interaction-exact-max-corpus-memory-gib 4
 ```
 
+The completed 563-task run on a 32 GB RTX 5090 with a 24 GiB host memory cap used
+batch size 8 for 450 tasks, 2 for 103 and 1 for 10, reducing it only after a failure
+at the larger size. No task needed a maximum length below 32768. Of its result
+files, 87 record `max_seq_length` 32768 and 476 record 262144: the latter ran
+before truncation was enabled and have no query or document longer than 32768
+tokens (at most 31636 before the chat template adds 10), so they were not re-run.
+See results PR
+[#57](https://huggingface.co/datasets/hakari-bench/results/discussions/57).
+
 The model card notes that batch size 1 gives exact reference embeddings, because
 left padding slightly perturbs the linear-attention layers. The official text
 example scores matched within 0.1 at batch sizes 1 and 8. Record the batch size
