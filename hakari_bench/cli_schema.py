@@ -160,6 +160,7 @@ class LateInteractionParams(ParamsModel):
     attend_to_expansion_tokens: bool | None = None
     exact_document_batch_size: int | None = Field(default=None, gt=0)
     exact_query_batch_size: int | None = Field(default=None, gt=0)
+    exact_max_corpus_memory_gib: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class EvaluateParamsJson(ParamsModel):

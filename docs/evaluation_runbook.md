@@ -183,6 +183,9 @@ uv run hakari-bench evaluate bm25 \
   --all
 ```
 
+For multi-vector models whose corpus embeddings do not fit in host memory, see
+[Large Multi-Vector Corpora](late_interaction_evaluation.md#large-multi-vector-corpora).
+
 For long GPU runs, pass the model author's recommended attention option when
 known, such as `--attn-implementation sdpa`, `--flash-attn2`, or
 `--attn-implementation flash_attention_2`. Reduce `--batch-size` before

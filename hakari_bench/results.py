@@ -271,6 +271,9 @@ def run_or_load_task(
             corpus_prompt_name=args.corpus_prompt_name,
             exact_doc_batch_size=int(late_interaction_payload["exact"]["doc_batch_size"]),
             exact_query_batch_size=int(late_interaction_payload["exact"]["query_batch_size"]),
+            exact_max_corpus_embedding_bytes=_gib_to_bytes(
+                late_interaction_payload["exact"].get("max_corpus_memory_gib")
+            ),
             device=args.device,
             aggregate_metric=args.aggregate_metric,
             embedding_variants=getattr(args, "embedding_variants", []),
@@ -672,7 +675,19 @@ def aggregate_metric_value_for(metrics: dict[str, float], suffix: str) -> float:
     return float(np.mean(values))
 
 
+def _gib_to_bytes(value: float | None) -> int | None:
+    return None if value is None else int(value * 1024**3)
+
+
 def _late_interaction_config_from_args(args: Any) -> dict[str, Any]:
+    exact: dict[str, Any] = {
+        "doc_batch_size": int(args.late_interaction_exact_doc_batch_size),
+        "query_batch_size": int(args.late_interaction_exact_query_batch_size),
+    }
+    corpus_memory_gib = getattr(args, "late_interaction_exact_max_corpus_memory_gib", None)
+    if corpus_memory_gib is not None:
+        # Only recorded when set, so default runs keep their configuration payload.
+        exact["max_corpus_memory_gib"] = float(corpus_memory_gib)
     return {
         "scoring": "exact_maxsim",
         "query_length": getattr(args, "late_interaction_query_length", None),
@@ -680,10 +695,7 @@ def _late_interaction_config_from_args(args: Any) -> dict[str, Any]:
         "query_prefix": getattr(args, "late_interaction_query_prefix", None),
         "document_prefix": getattr(args, "late_interaction_document_prefix", None),
         "attend_to_expansion_tokens": getattr(args, "late_interaction_attend_to_expansion_tokens", None),
-        "exact": {
-            "doc_batch_size": int(args.late_interaction_exact_doc_batch_size),
-            "query_batch_size": int(args.late_interaction_exact_query_batch_size),
-        },
+        "exact": exact,
     }
 
 

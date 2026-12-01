@@ -1,0 +1,62 @@
+id: tencent/OmniEVIE-4B
+source:
+  type: huggingface
+  name: tencent/OmniEVIE-4B
+  revision_requested: a623d90210e3fb06f6acc249b5ddbff9d4efc7f6
+  revision: a623d90210e3fb06f6acc249b5ddbff9d4efc7f6
+method: late-interaction
+parameters:
+  total: 4544510464
+  trainable: 4544510464
+  input_embedding: 635699200
+  non_text: 333514240
+  active: 3575297024
+embedding:
+  output_dimension: 2048
+  truncate_dims: null
+runtime:
+  dtype: bf16
+  attn_implementation: flash_attention_2
+  max_seq_length: 32768
+  trust_remote_code: false
+  backend_library: sentence-transformers
+  similarity_fn_name: maxsim
+prompts: {}
+language_support:
+  category: multilingual
+  evidence:
+    source_url: https://huggingface.co/tencent/OmniEVIE-4B
+    classification_policy: model identity first; use broad score evidence only for
+      models without explicit language identity
+    classification_reason: model_identity_multilingual_or_bilingual
+target:
+  all: true
+  evaluation_scope: standard
+license:
+  id: apache-2.0
+  label: Apache 2.0
+  type: permissive
+  commercial_use: allowed
+  source: huggingface_model_card
+  source_url: https://huggingface.co/tencent/OmniEVIE-4B
+links:
+  huggingface: https://huggingface.co/tencent/OmniEVIE-4B
+  github: https://github.com/Tencent/OmniEVIE
+  papers:
+  - title: 'OmniEVIE: Evidence-Vector-Informed Embedding for Multi-modal Retrieval'
+    url: https://arxiv.org/abs/2611.32203
+notes:
+- Use --model-loader examples.custom_backends.st_multivector:load_model with
+  SentenceTransformers >=6.3.0 and Transformers >=5.13.1. FlashAttention 2 and the
+  optimized FLA and causal-conv1d kernels are required for the evaluated runtime.
+- The checkpoint emits one 2048-dimensional vector per token and disables text
+  truncation (maximum position 262144). HAKARI truncates queries and documents at
+  32768 tokens because longer inputs do not fit a 32 GB accelerator. Full runs need
+  --late-interaction-exact-max-corpus-memory-gib.
+- The documented Matryoshka prefixes are renormalized by the provider; HAKARI
+  late-interaction truncate variants do not renormalize, so only the native
+  dimension is evaluated.
+- Evaluates the uncompressed multi-vector retrieval of SentenceTransformers, not the
+  provider's compressed int8 index or query saliency gate.
+- Parameter counts come from the loaded model. The safetensors header total is
+  5244928 higher because it includes an unused custom_text_proj head.
