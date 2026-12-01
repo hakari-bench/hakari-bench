@@ -51,8 +51,9 @@ class HostMultiVectorBackend:
         embeddings: list[Any] = [None] * len(sentences)
         for start in range(0, len(order), batch_size):
             indices = order[start : start + batch_size]
+            # Declare the modality: a bare media URL in a text corpus must not be fetched as media.
             batch = method(
-                [sentences[index] for index in indices], batch_size=batch_size,
+                [{"text": sentences[index]} for index in indices], batch_size=batch_size,
                 show_progress_bar=show_progress_bar, convert_to_numpy=False, **kwargs,
             )
             for index, embedding in zip(indices, batch, strict=True):

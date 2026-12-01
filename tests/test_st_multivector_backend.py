@@ -10,8 +10,10 @@ from hakari_bench.models import ModelLoadConfig
 
 def _backend(calls: list) -> HostMultiVectorBackend:
     def encoder(role: str):
-        def encode(sentences, **kwargs):
-            calls.append((role, list(sentences), kwargs))
+        def encode(inputs, **kwargs):
+            assert all(set(item) == {"text"} for item in inputs)
+            sentences = [item["text"] for item in inputs]
+            calls.append((role, sentences, kwargs))
             return [torch.full((len(sentence), 2), float(len(sentence)), dtype=torch.bfloat16) for sentence in sentences]
 
         return encode
@@ -49,6 +51,18 @@ def test_host_backend_forwards_prompt_options() -> None:
     _backend(calls).encode(["a"], is_query=True, batch_size=4, prompt_name="query_video")
 
     assert calls[0][2]["prompt_name"] == "query_video"
+
+
+@pytest.mark.parametrize("is_query", [True, False])
+def test_host_backend_declares_media_like_strings_as_text(is_query: bool) -> None:
+    calls: list = []
+    url = "http://www.youtube.com/watch?v=abc"
+
+    # The fake encoder rejects anything but explicit text inputs, which stops a bare URL
+    # from being detected as a video.
+    _backend(calls).encode([url], is_query=is_query, batch_size=1)
+
+    assert calls[0][1] == [url]
 
 
 class _FakeTransformer:

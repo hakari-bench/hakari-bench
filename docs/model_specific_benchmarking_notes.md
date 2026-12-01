@@ -1607,6 +1607,11 @@ queries and documents at 32768 tokens (`runtime.max_seq_length`), a length in
 line with other long-context models on the leaderboard. This differs from the
 provider's untruncated configuration; scores on long-document tasks are not
 full-document scores. The custom loader applies the limit to the processor.
+SentenceTransformers treats a string that is only a media URL or media file path
+as that medium. The custom loader therefore passes every query and document as an
+explicit text input, which tokenizes ordinary strings identically and keeps URL-only
+documents (present in `NanoVNMTEB/touche2020_vn`) as text.
+
 Long-document tasks still need the corpus memory budget:
 
 ```bash
