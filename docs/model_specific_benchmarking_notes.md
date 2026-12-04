@@ -1689,7 +1689,17 @@ CUDA_VISIBLE_DEVICES=0 uv run \
 ```
 
 Reduce `--batch-size` for tasks with long documents rather than lowering the
-maximum length.
+maximum length. The completed run on a 32 GB RTX 5090 used batch size 32 for 477
+tasks, 8 for 29, and 2 for 57, with
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to limit fragmentation.
+
+The text embeddings are strongly anisotropic: on 500 NanoSciFact documents the
+mean embedding has norm 0.64 and the average pairwise cosine is 0.40. The int8
+and binary variants rescale or threshold each dimension and score above the
+base cosine result (all-task mean nDCG@10 37.9 and 38.5 versus 32.7), while the
+rescore variants stay close to base. This is a property of the model, not of
+the benchmark pipeline; the base rows reproduce the official embeddings. The
+upstream card also lists documents, OCR-heavy content, and code as out of scope.
 
 ## Amgix Static Retrieval Multilingual 69M
 

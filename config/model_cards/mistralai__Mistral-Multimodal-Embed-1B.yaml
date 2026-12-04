@@ -73,3 +73,10 @@ notes:
 - With FP32 and BF16 weights, SentenceTransformers embeddings matched the official
   Transformers get_text_features example (cosine 1.0 at 1e-5) for English, Japanese,
   code, and URL-only strings.
+- Text embeddings are strongly anisotropic. On 500 NanoSciFact documents the mean
+  embedding has norm 0.64, the average pairwise cosine is 0.40, and eight dimensions
+  hold 18% of the squared norm. The int8 and binary variants, which rescale or
+  threshold each dimension, therefore score above the base cosine result; the
+  rescore variants, which rerank with the original vectors, stay close to base.
+- The full 563-task run used batch size 32 for 477 tasks, 8 for 29, and 2 for 57,
+  reducing it only after an out-of-memory failure at the larger size.
