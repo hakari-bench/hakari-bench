@@ -49,6 +49,13 @@ notes:
 - Image, video, and multilingual text dual encoder (codename Clipstral). HAKARI-Bench
   evaluates only the text tower; queries and documents are encoded identically with
   no prompt or instruction, as in the official examples.
+- Text-to-text retrieval is not an officially supported use case. The text tower
+  was trained contrastively on image-caption and video-caption pairs only, and the
+  upstream card, paper, and blog report image and video retrieval and classification
+  results but no text-only benchmarks. Low text retrieval scores reflect the model,
+  not the evaluation setup. On NanoBEIR-en, re-encoding with the official Transformers
+  get_text_features path reproduced the published nDCG@10 (36.5) in BF16 and FP32,
+  and with the 512-token truncation used by the official demo.
 - The text tower is a 14-layer causal Transformer with EOS-token pooling and a linear
   projection to the shared 1,024-dimensional space; embeddings are L2-normalized in
   FP32. No Matryoshka or truncation dimensions are documented.

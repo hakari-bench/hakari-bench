@@ -1701,6 +1701,14 @@ rescore variants stay close to base. This is a property of the model, not of
 the benchmark pipeline; the base rows reproduce the official embeddings. The
 upstream card also lists documents, OCR-heavy content, and code as out of scope.
 
+Text-to-text retrieval is not an officially supported use case. The text tower
+was trained contrastively on image-caption and video-caption pairs only, and the
+upstream card, paper, and blog report no text-only benchmarks. A NanoBEIR-en
+check with the official Transformers `get_text_features` path reproduced the
+published average nDCG@10 (36.5) in BF16 and FP32, and with the 512-token
+truncation used by the official demo, so the low scores are not caused by the
+evaluation setup.
+
 ## Amgix Static Retrieval Multilingual 69M
 
 `amgix/static-retrieval-multilingual-69m-v1` (revision
