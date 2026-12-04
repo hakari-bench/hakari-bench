@@ -2032,7 +2032,8 @@ def _model_source_with_revision(source: Any, *, requested_revision: str | None) 
 
 # Module names of non-text encoders and projectors bundled with multimodal
 # checkpoints (Qwen-VL ``visual``, LLaVA/Mistral3/T5Gemma2 ``vision_tower`` and
-# ``multi_modal_projector``, Gemma 3n ``audio_tower``/``embed_vision``, ...).
+# ``multi_modal_projector``, Gemma 3n ``audio_tower``/``embed_vision``, the
+# video ``temporal_encoder`` of Mistral Multimodal Embed, ...).
 # Text retrieval never runs them, so they are not active parameters.
 NON_TEXT_MODULE_NAMES = frozenset(
     {
@@ -2047,6 +2048,7 @@ NON_TEXT_MODULE_NAMES = frozenset(
         "audio_encoder",
         "embed_vision",
         "embed_audio",
+        "temporal_encoder",
     }
 )
 

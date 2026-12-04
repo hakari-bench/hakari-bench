@@ -1,6 +1,6 @@
 # Model-Specific Benchmarking Notes
 
-This document collects model-family and checkpoint-specific benchmarking decisions that override generic HAKARI-Bench defaults. It records verified prompts, prompt names, attention implementations, dtype choices, max sequence length concerns, trust-remote-code notes, tokenizer quirks, sparse settings, ColBERT/PyLate options, OpenAI settings, and runtime observations for models such as Ruri, E5, Qwen3, EmbeddingGemma, Bekko, Jina, Snowflake Arctic, IBM Granite, F2LLM, Perplexity, GTE, SPLADE, OpenAI embeddings, and static similarity MRL models. Coding agents should use this file when searching for exact model run settings, prompt overrides, attention recommendations, compatibility notes, or reproducibility caveats.
+This document collects model-family and checkpoint-specific benchmarking decisions that override generic HAKARI-Bench defaults. It records verified prompts, prompt names, attention implementations, dtype choices, max sequence length concerns, trust-remote-code notes, tokenizer quirks, sparse settings, ColBERT/PyLate options, OpenAI settings, and runtime observations for models such as Ruri, E5, Qwen3, EmbeddingGemma, Bekko, Jina, Snowflake Arctic, IBM Granite, F2LLM, Perplexity, GTE, SPLADE, OpenAI embeddings, static similarity MRL models, Mistral Multimodal Embed, and Amgix static retrieval models. Coding agents should use this file when searching for exact model run settings, prompt overrides, attention recommendations, compatibility notes, or reproducibility caveats.
 
 When measuring specific models, follow the notes in this document. These notes
 override generic benchmarking defaults when they are more specific, because some
@@ -1642,3 +1642,87 @@ HAKARI late-interaction truncate variants do not renormalize, so evaluate the
 native dimension only. The safetensors header total is 5244928 larger than the
 loaded model because it includes an unused `custom_text_proj` head.
 
+
+## Mistral Multimodal Embed 1B
+
+`mistralai/Mistral-Multimodal-Embed-1B` (revision
+`bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff`) is an image, video, and
+multilingual text dual encoder. HAKARI-Bench evaluates only its text tower. Use
+the reviewed card
+[`mistralai__Mistral-Multimodal-Embed-1B.yaml`](../config/model_cards/mistralai__Mistral-Multimodal-Embed-1B.yaml).
+
+- The text tower is a 14-layer causal Transformer with EOS-token pooling, a
+  linear projection to 1024 dimensions, and FP32 L2 normalization. The model
+  has no prompts or instructions; queries and documents are encoded the same
+  way.
+- The remote code always calls `torch.nn.functional.scaled_dot_product_attention`
+  and rejects a Transformers `attn_implementation` argument, so do not pass
+  `--attn-implementation`. Loading the Sentence Transformers processor needs
+  Pillow, `opencv-python-headless`, and torchvision even for text, so add them
+  to the environment (for torch 2.9.0, `torchvision==0.24.0`).
+- Sentence Transformers infers each input's modality, so a document that is
+  only an image or video URL would be fetched as media. The
+  `hakari_bench.model_loaders:load_text_only_sentence_transformer` loader
+  restricts the model to its text modality.
+- The upstream card states that the text tower has no fixed context limit, and
+  the checkpoint disables tokenizer truncation in `processing_kwargs`, so
+  `max_seq_length` alone has no effect. The explicit causal mask grows
+  quadratically: one 65536-token input peaked at 29.5 GB in BF16 and 131072
+  tokens did not fit a 32 GB GPU. The card truncates inputs at 32768 tokens, in
+  line with other long-context models on the leaderboard, through the loader's
+  `text_truncation` option. Tokenizer truncation keeps the final EOS token used
+  for pooling. Scores on long-document tasks are not full-document scores.
+- With FP32 and BF16 weights, the loader's embeddings matched the official
+  `AutoModel.get_text_features` example (cosine 1.0 to five decimals) for
+  English, Japanese, code, and URL-only strings.
+- Parameter counts follow the checkpoint: the vision tower (408,550,400) and
+  the video `temporal_encoder` (50,386,944) are non-text parameters, so active
+  parameters are 547,801,857.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run \
+  --with pillow --with opencv-python-headless --with torchvision==0.24.0 \
+  hakari-bench evaluate from-model-card \
+  --model-card config/model_cards/mistralai__Mistral-Multimodal-Embed-1B.yaml \
+  --params-json '{"model":{"loader":"hakari_bench.model_loaders:load_text_only_sentence_transformer","loader_kwargs":{"text_truncation":true}}}' \
+  --all --device cuda:0 --batch-size 32
+```
+
+Reduce `--batch-size` for tasks with long documents rather than lowering the
+maximum length. The completed run on a 32 GB RTX 5090 used batch size 32 for 477
+tasks, 8 for 29, and 2 for 57, with
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to limit fragmentation.
+
+The text embeddings are strongly anisotropic: on 500 NanoSciFact documents the
+mean embedding has norm 0.64 and the average pairwise cosine is 0.40. The int8
+and binary variants rescale or threshold each dimension and score above the
+base cosine result (all-task mean nDCG@10 37.9 and 38.5 versus 32.7), while the
+rescore variants stay close to base. This is a property of the model, not of
+the benchmark pipeline; the base rows reproduce the official embeddings. The
+upstream card also lists documents, OCR-heavy content, and code as out of scope.
+
+## Amgix Static Retrieval Multilingual 69M
+
+`amgix/static-retrieval-multilingual-69m-v1` (revision
+`f777a93cd958b280b6c7fad5aaac3cd59d676822`) is a Model2Vec static embedding
+model distilled from `ibm-granite/granite-embedding-97m-multilingual-r2` and
+fine-tuned for multilingual retrieval. Use the reviewed card
+[`amgix__static-retrieval-multilingual-69m-v1.yaml`](../config/model_cards/amgix__static-retrieval-multilingual-69m-v1.yaml).
+
+- Sentence Transformers loads a single `StaticEmbedding` module (179,936 x 384)
+  with no `Normalize` module, empty query/document prompts, and no finite
+  `max_seq_length`. No attention setting or remote code is involved.
+- Sentence Transformers embeddings match
+  `model2vec.StaticModel.encode(max_length=None)` exactly. The Model2Vec default
+  `encode()` truncates to 512 tokens; the benchmark keeps the Sentence
+  Transformers default without truncation, so very long documents can differ
+  slightly from the Model2Vec default.
+- No Matryoshka dimensions are documented. BF16 and FP32 embeddings agree to
+  cosine 0.99999; the card uses the default BF16 inference dtype. The model is
+  fast enough to evaluate on CPU.
+
+```bash
+uv run hakari-bench evaluate from-model-card \
+  --model-card config/model_cards/amgix__static-retrieval-multilingual-69m-v1.yaml \
+  --all --device cpu --batch-size 256
+```

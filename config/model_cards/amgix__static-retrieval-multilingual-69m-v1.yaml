@@ -1,0 +1,56 @@
+id: amgix/static-retrieval-multilingual-69m-v1
+source:
+  type: huggingface
+  name: amgix/static-retrieval-multilingual-69m-v1
+  revision: f777a93cd958b280b6c7fad5aaac3cd59d676822
+method: dense
+license:
+  id: apache-2.0
+  label: Apache 2.0
+  type: permissive
+  commercial_use: allowed
+  source: huggingface_model_card
+  source_url: https://huggingface.co/amgix/static-retrieval-multilingual-69m-v1
+links:
+  huggingface: https://huggingface.co/amgix/static-retrieval-multilingual-69m-v1
+  github: https://github.com/MinishLab/model2vec
+parameters:
+  total: 69095424
+  trainable: 69095424
+  input_embedding: 69095424
+  active: 0
+embedding:
+  output_dimension: 384
+  truncate_dims: null
+  mrl_support: false
+  normalize: false
+runtime:
+  dtype: bf16
+  trust_remote_code: false
+  backend_library: sentence-transformers
+  similarity_fn_name: cosine
+language_support:
+  category: multilingual
+  evidence:
+    source_url: https://huggingface.co/amgix/static-retrieval-multilingual-69m-v1
+    classification_policy: model identity first; use broad score evidence only for
+      models without explicit language identity
+    classification_reason: model_identity_multilingual_or_bilingual
+target:
+  all: true
+  evaluation_scope: standard
+notes:
+- Model2Vec static embedding model distilled from
+  ibm-granite/granite-embedding-97m-multilingual-r2 and fine-tuned for multilingual
+  retrieval. The table is 179,936 tokens by 384 dimensions.
+- SentenceTransformers loads a single StaticEmbedding module with no Normalize module,
+  empty query/document prompts, and no finite max_seq_length. Attention settings and
+  remote code are not required; cosine similarity normalizes the mean-pooled vectors.
+- SentenceTransformers embeddings match model2vec StaticModel.encode(max_length=None)
+  exactly. model2vec's default encode() truncates inputs to 512 tokens; the benchmark
+  keeps the SentenceTransformers default without truncation, so very long documents
+  can differ slightly from the model2vec default.
+- No Matryoshka or truncation dimensions are documented; evaluate the native
+  dimension and the default quantized/rescore variants.
+- Evaluation uses the HAKARI default BF16 inference dtype. The upstream safetensors
+  checkpoint stores FP32 weights; BF16 and FP32 embeddings agree to cosine 0.99999.
