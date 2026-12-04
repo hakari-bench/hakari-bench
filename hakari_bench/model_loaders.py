@@ -9,6 +9,15 @@ Very long raw benchmark documents can therefore crash the native tokenizer
 process before `max_seq_length` has a chance to shorten token IDs. The wrapper
 keeps Sentence Transformers `SparseEncoder` loading intact and only applies a
 pre-tokenizer character limit to raw query/document strings.
+
+The text-only Sentence Transformers loader exists because multimodal
+checkpoints (for example image/video/text dual encoders) let Sentence
+Transformers infer each input's modality from its content. Benchmark strings
+that look like media URLs or paths would then be fetched as images or videos.
+Restricting the loaded model to its text modality keeps every benchmark input
+on the text encoder. It can also re-enable text truncation for checkpoints
+that disable it in ``processing_kwargs`` (so ``max_seq_length`` alone is
+ignored), when a benchmark-wide maximum length is required.
 """
 
 from __future__ import annotations
@@ -265,3 +274,68 @@ def load_mxbai_rerank_v2(config: ModelLoadConfig) -> MxbaiRerankV2Adapter:
         raise ValueError(f"Unsupported mxbai-rerank-v2 loader kwargs: {', '.join(sorted(kwargs))}")
     model = load_model(replace(config, model_loader=None, model_loader_kwargs=None))
     return MxbaiRerankV2Adapter(model, max_batch_tokens=max_batch_tokens)
+
+
+def restrict_sentence_transformer_to_text(model: Any) -> Any:
+    """Restrict every multimodal Sentence Transformers module to text inputs."""
+    restricted = 0
+    for module in model.modules() if isinstance(model, torch.nn.Module) else ():
+        modality_config = getattr(module, "modality_config", None)
+        if not isinstance(modality_config, dict):
+            continue
+        if "text" not in modality_config:
+            raise ValueError(f"{type(module).__name__} has no text modality to restrict to.")
+        module.modality_config = {"text": modality_config["text"]}
+        input_formatter = getattr(module, "input_formatter", None)
+        if input_formatter is not None:
+            input_formatter.supported_modalities = ["text"]
+        restricted += 1
+    if restricted == 0:
+        raise ValueError("No Sentence Transformers module with a modality_config was found.")
+    return model
+
+
+def enable_sentence_transformer_text_truncation(model: Any, max_seq_length: int) -> Any:
+    """Re-enable text truncation that a checkpoint disabled in ``processing_kwargs``."""
+    enabled = 0
+    for module in model.modules() if isinstance(model, torch.nn.Module) else ():
+        processing_kwargs = getattr(module, "processing_kwargs", None)
+        if not isinstance(processing_kwargs, dict):
+            continue
+        text_kwargs = dict(processing_kwargs.get("text") or {})
+        text_kwargs["truncation"] = "longest_first"
+        module.processing_kwargs = {**processing_kwargs, "text": text_kwargs}
+        if hasattr(module, "max_seq_length"):
+            module.max_seq_length = max_seq_length
+        enabled += 1
+    if enabled == 0:
+        raise ValueError("No Sentence Transformers module with processing_kwargs was found.")
+    return model
+
+
+def load_text_only_sentence_transformer(config: ModelLoadConfig) -> Any:
+    """Load a dense multimodal SentenceTransformer that only accepts text inputs.
+
+    Loader kwargs:
+        text_truncation: when true, truncate text to ``max_seq_length`` even if
+            the checkpoint disables tokenizer truncation in ``processing_kwargs``.
+    """
+    from hakari_bench.models import load_model
+
+    if config.model_type != "dense":
+        raise ValueError("load_text_only_sentence_transformer supports dense evaluation only.")
+    kwargs = dict(config.model_loader_kwargs or {})
+    text_truncation = kwargs.pop("text_truncation", False)
+    if kwargs:
+        names = ", ".join(sorted(kwargs))
+        raise ValueError(f"Unsupported text-only loader kwargs: {names}")
+    if not isinstance(text_truncation, bool):
+        raise ValueError("text_truncation must be a boolean.")
+    if text_truncation and config.max_seq_length is None:
+        raise ValueError("text_truncation requires --model-max-seq-length.")
+    model = load_model(replace(config, model_loader=None, model_loader_kwargs=None))
+    restrict_sentence_transformer_to_text(model)
+    if text_truncation:
+        assert config.max_seq_length is not None
+        enable_sentence_transformer_text_truncation(model, config.max_seq_length)
+    return model
