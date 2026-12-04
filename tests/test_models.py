@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,6 +12,7 @@ import torch
 from hakari_bench.model_loaders import (
     PreTokenizerCharacterLimitSparseEncoder,
     load_safe_japanese_sparse_encoder,
+    load_text_only_sentence_transformer,
 )
 from hakari_bench.models import (
     ColbertLateInteractionAdapter,
@@ -102,6 +104,69 @@ def test_safe_japanese_sparse_encoder_loader_rejects_unknown_kwargs() -> None:
                 model_type="sparse",
                 model_loader_kwargs={"unexpected": True},
             )
+        )
+
+
+def test_text_only_sentence_transformer_loader_restricts_input_modalities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sentence_transformers.base.modality import InputFormatter, infer_batch_modality
+
+    class FakeMultimodalModule(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.modality_config = {
+                "text": {"method": "get_text_features"},
+                "image": {"method": "get_image_features"},
+                "video": {"method": "get_video_features"},
+            }
+            self.input_formatter = InputFormatter(model_type="mistral_contrastive")
+            self.input_formatter.supported_modalities = ["text", "image", "video"]
+            self.processing_kwargs = {"text": {"truncation": False}}
+            self.max_seq_length: int | None = None
+
+        @property
+        def modalities(self) -> list[Any]:
+            return list(self.modality_config)
+
+    class FakeSentenceTransformer(torch.nn.Sequential):
+        def __init__(self, model_name_or_path: str, **kwargs: object) -> None:
+            super().__init__(FakeMultimodalModule())
+
+    monkeypatch.setattr("hakari_bench.models._import_sentence_transformer", lambda: FakeSentenceTransformer)
+    config = ModelLoadConfig(
+        model_name_or_path="org/multimodal-embedding",
+        model_type="dense",
+        dtype="fp32",
+        model_loader="hakari_bench.model_loaders:load_text_only_sentence_transformer",
+    )
+
+    model = load_text_only_sentence_transformer(config)
+
+    module = model[0]
+    assert module.modalities == ["text"]
+    assert module.input_formatter.supported_modalities == ["text"]
+    inputs: list[Any] = ["plain query", "https://www.youtube.com/watch?v=abc", "https://example.com/cat.jpg"]
+    assert infer_batch_modality(inputs, supported_modalities=module.modalities) == "text"
+    assert module.processing_kwargs == {"text": {"truncation": False}}
+
+    truncated = load_text_only_sentence_transformer(
+        replace(config, max_seq_length=64, model_loader_kwargs={"text_truncation": True})
+    )
+    assert truncated[0].processing_kwargs == {"text": {"truncation": "longest_first"}}
+    assert truncated[0].max_seq_length == 64
+
+
+def test_text_only_sentence_transformer_loader_rejects_invalid_options() -> None:
+    with pytest.raises(ValueError, match="dense"):
+        load_text_only_sentence_transformer(ModelLoadConfig(model_name_or_path="m", model_type="sparse"))
+    with pytest.raises(ValueError, match="Unsupported text-only loader kwargs"):
+        load_text_only_sentence_transformer(
+            ModelLoadConfig(model_name_or_path="m", model_type="dense", model_loader_kwargs={"x": 1})
+        )
+    with pytest.raises(ValueError, match="requires --model-max-seq-length"):
+        load_text_only_sentence_transformer(
+            ModelLoadConfig(model_name_or_path="m", model_type="dense", model_loader_kwargs={"text_truncation": True})
         )
 
 
@@ -1034,6 +1099,20 @@ def test_count_parameters_from_tensor_shapes_excludes_non_text_modules() -> None
         "non_text": 15,
         "active": 24,
     }
+
+
+def test_count_parameters_from_tensor_shapes_excludes_video_temporal_encoder() -> None:
+    counts = count_parameters_from_tensor_shapes(
+        {
+            "text_model.embed_tokens.weight": [10, 4],
+            "text_model.layers.0.mlp.weight": [4, 4],
+            "vision_model.layers.0.attn.weight": [3, 3],
+            "temporal_encoder.layers.0.attn.weight": [2, 2],
+        }
+    )
+
+    assert counts["non_text"] == 13
+    assert counts["active"] == 16
 
 
 def test_count_parameters_from_tensor_shapes_uses_largest_text_embedding_table() -> None:
